@@ -20,6 +20,7 @@
 
     <div id="main">
       <div id="topbar">
+        <button class="side-toggle" id="side-toggle" type="button" aria-controls="side" aria-expanded="true" title="サイドバーを開閉">☰</button>
         <h1 id="main-title">iCloud Reminders</h1>
         <button class="qbtn" id="quick-task-btn" title="鳴りません">＋やること</button>
         <button class="qbtn" id="quick-remind-btn" title="その時刻に鳴ります">＋リマインド</button>
@@ -109,6 +110,11 @@
       <div class="frow">
         <label>着手中(🚩)</label>
         <input type="checkbox" id="edit-flagged" />
+      </div>
+      <div class="frow">
+        <label>スポイラー</label>
+        <input type="checkbox" id="edit-spoiler" />
+        <span class="hint">皿に載った時だけ表示します。</span>
       </div>
       <div class="frow">
         <label>区分</label>

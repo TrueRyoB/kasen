@@ -89,6 +89,38 @@ const LADDER = [
 
 const $ = <T extends HTMLElement = HTMLElement>(sel: string) => document.querySelector<T>(sel);
 
+const SIDEBAR_COLLAPSED_KEY = "reminder.sidebar-collapsed";
+const compactWindowQuery = window.matchMedia("(max-width: 860px)");
+let userSidebarCollapsed = false;
+function setSidebarCollapsed(collapsed: boolean, persist = false) {
+  document.body.classList.toggle("side-collapsed", collapsed);
+  const toggle = $<HTMLButtonElement>("#side-toggle");
+  if (toggle) {
+    toggle.setAttribute("aria-expanded", String(!collapsed));
+    toggle.title = collapsed ? "サイドバーを開く" : "サイドバーを閉じる";
+  }
+  if (persist) {
+    try {
+      localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(userSidebarCollapsed));
+    } catch {
+      // A private/restricted WebView may not expose localStorage. The control
+      // remains useful for the current window in that case.
+    }
+  }
+}
+function syncSidebarForWindow() {
+  // Snapped half-screen windows always prioritise the task pane. The user's
+  // preference is reapplied when the window grows back past the compact mode.
+  setSidebarCollapsed(compactWindowQuery.matches || userSidebarCollapsed);
+}
+try {
+  userSidebarCollapsed = localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === "true";
+} catch {
+  userSidebarCollapsed = false;
+}
+syncSidebarForWindow();
+compactWindowQuery.addEventListener("change", syncSidebarForWindow);
+
 const overlayEl = $("#overlay");
 let dismissableSheet: HTMLElement | null = null;
 
@@ -307,14 +339,42 @@ function byId(id: string): AggregatedReminder | undefined {
 function parseTags(title: string): { tags: string[]; clean: string } {
   const tags: string[] = [];
   const clean = title
+    // `||spoiler||` is deliberately kept in the iCloud-visible title, so the
+    // choice survives a proxy-store reset and is understandable on other apps.
+    .replace(/\|\|\s*spoiler\s*\|\|/gi, "")
     .replace(/\[([^\[\]]+)\]/g, (_m, k: string) => {
       const key = k.trim();
-      if (key && !tags.includes(key)) tags.push(key);
+      if (key && key.toLowerCase() !== "spoiler" && !tags.includes(key)) tags.push(key);
       return "";
     })
     .replace(/\s+/g, " ")
     .trim();
   return { tags, clean };
+}
+function isSpoilerTask(r: Reminder): boolean {
+  return /\|\|\s*spoiler\s*\|\||\[spoiler\]/i.test(r.title);
+}
+function spoilerTitle(title: string, enabled: boolean): string {
+  const withoutSpoiler = title
+    .replace(/\|\|\s*spoiler\s*\|\|\s*/gi, "")
+    .replace(/\[spoiler\]\s*/gi, "")
+    .trim();
+  return enabled ? `||spoiler||${withoutSpoiler ? ` ${withoutSpoiler}` : ""}` : withoutSpoiler;
+}
+function titleHtml(r: Reminder, revealSpoilers = false): string {
+  if (isSpoilerTask(r) && !revealSpoilers) return "🎲 非表示タスク";
+  // The active task is the deliberate reveal boundary: preview surfaces and
+  // the draft plate conceal spoilers until the task reaches the spotlight.
+  return cleanTitle(r)
+    .split(/(\|\|[^|\r\n]+\|\|)/g)
+    .map((part) => {
+      const match = part.match(/^\|\|([^|\r\n]+)\|\|$/);
+      if (!match) return escapeHtml(part);
+      return revealSpoilers
+        ? escapeHtml(match[1])
+        : `<span class="inline-spoiler" aria-label="非表示のテキスト">${escapeHtml(match[1])}</span>`;
+    })
+    .join("");
 }
 function tagsOf(r: Reminder): string[] {
   return parseTags(r.title).tags;
@@ -529,6 +589,7 @@ function candidatesFor(env: string | null, plate: string[]): Candidate[] {
           why.push([`⬆浮上(${Math.floor(a)}日)`, "orange"]);
         }
       }
+      if (isSpoilerTask(r)) why.push(["🎲 非表示", "purple"]);
       if (why.length === 0) why.push(["・柔軟", ""]);
       return { r, score, why };
     })
@@ -543,17 +604,33 @@ function plateWeight(): number {
 }
 
 /// 皿の自動仮組み: 義務全部 + 締切不明を必ず1枚 + 高スコア順に容量まで。
+/// Spoiler cards are intentionally not ordinary recommendations.  They are
+/// dealt into the plate at intervals, where selecting the plate reveals them,
+/// instead of repeatedly tempting the user from the candidate column.
 function autoComposePlate() {
   if (!sessionDecl) return;
+  const decl = sessionDecl;
   plateIds = deadlineZone(allCache).all.map((r) => r.id);
-  const room = () => (sessionDecl ? sessionDecl.min - plateWeight() : 0);
-  const noDeadline = candidatesFor(sessionDecl.env, plateIds).find(
+  const room = () => decl.min - plateWeight();
+  const regularCandidates = () => candidatesFor(decl.env, plateIds).filter((c) => !isSpoilerTask(c.r));
+  const noDeadline = regularCandidates().find(
     (c) => !c.r.dueDate && sizeWeight(c.r) <= room(),
   );
   if (noDeadline) plateIds.push(noDeadline.r.id);
-  for (const c of candidatesFor(sessionDecl.env, plateIds)) {
+  for (const c of regularCandidates()) {
     if (plateIds.length >= 8) break;
     if (sizeWeight(c.r) <= room()) plateIds.push(c.r.id);
+  }
+
+  // Deal an eligible hidden task after every three visible tasks (and one in
+  // a short plate when room permits). This is deterministic, respects the
+  // declared time budget, and never displaces a deadline-zone obligation.
+  const spoilers = candidatesFor(decl.env, plateIds).filter((c) => isSpoilerTask(c.r));
+  let insertAt = Math.min(3, plateIds.length);
+  for (const spoiler of spoilers) {
+    if (plateIds.length >= 8 || sizeWeight(spoiler.r) > room()) continue;
+    plateIds.splice(insertAt, 0, spoiler.r.id);
+    insertAt = Math.min(insertAt + 4, plateIds.length);
   }
 }
 
@@ -567,8 +644,12 @@ function sizeBadge(r: Reminder): string {
   return s ? `<span class="qbadge">${s}</span>` : "";
 }
 
-function rowHtml(r: AggregatedReminder, opts: { showList?: boolean; draggable?: boolean } = {}): string {
+function rowHtml(
+  r: AggregatedReminder,
+  opts: { showList?: boolean; draggable?: boolean; revealSpoiler?: boolean } = {},
+): string {
   const cls = clsOf(r);
+  const hidden = isSpoilerTask(r) && !opts.revealSpoiler;
   const clsBadge =
     cls === "signal"
       ? `<span class="qbadge orange">時点</span>`
@@ -581,7 +662,9 @@ function rowHtml(r: AggregatedReminder, opts: { showList?: boolean; draggable?: 
     : isDueToday(r) && cls === "task"
       ? `<span class="qbadge blue">今日</span>`
       : "";
-  const metaBits = [
+  const metaBits = hidden
+    ? ["皿に載るまで内容は非表示です"]
+    : [
     fmtDue(r),
     opts.showList ? r.listTitle : null,
     metaOf(r).purpose ? `目的: ${metaOf(r).purpose}` : null,
@@ -590,14 +673,14 @@ function rowHtml(r: AggregatedReminder, opts: { showList?: boolean; draggable?: 
     .map(escapeHtml)
     .join(" ・ ");
   return `
-    <div class="row ${cls !== "task" ? "row-ghost" : ""}" data-reminder-id="${escapeHtml(r.id)}"
+    <div class="row ${cls !== "task" ? "row-ghost" : ""} ${hidden ? "row-spoiler" : ""}" data-reminder-id="${escapeHtml(r.id)}"
       ${opts.draggable ? 'draggable="true"' : ""}>
       <input type="checkbox" class="chk" data-reminder-id="${escapeHtml(r.id)}" ${r.completed ? "checked" : ""} />
       <button class="flagbtn ${r.flagged ? "on" : ""}" data-reminder-id="${escapeHtml(r.id)}"
         title="${r.flagged ? "着手中(タップで解除)" : "タップで着手中にする"}">🚩</button>
       <div class="t" data-edit-id="${escapeHtml(r.id)}">
-        <div class="name">${escapeHtml(cleanTitle(r))} ${dueBadge}${clsBadge}${groupBadge}${sizeBadge(r)}${tagBadges(r)}</div>
-        <div class="meta">${metaBits}${r.desc ? ` ・ ${escapeHtml(r.desc)}` : ""}</div>
+        <div class="name">${titleHtml(r, opts.revealSpoiler)} ${hidden ? "" : `${dueBadge}${clsBadge}${groupBadge}${sizeBadge(r)}${tagBadges(r)}`}</div>
+        <div class="meta">${metaBits}${!hidden && r.desc ? ` ・ ${escapeHtml(r.desc)}` : ""}</div>
       </div>
     </div>`;
 }
@@ -643,11 +726,14 @@ function renderIdle() {
       : next.flagged
         ? "🚩 着手中 — まず完遂しましょう"
         : "📅 今日が期限です";
+    const nextDetails = isSpoilerTask(next)
+      ? "皿に載せるまで内容は非表示です"
+      : `${why} ・ ${fmtDue(next)}${sizeOf(next) ? ` ・ ${sizeOf(next)}` : ""} ・ ${escapeHtml(next.listTitle)}${tagsOf(next).length ? ` ・ ${tagsOf(next).map(escapeHtml).join(" ")}` : ""}`;
     html += `
       <div id="nexthand">
         <div class="lbl">次の一手</div>
-        <div class="name">${escapeHtml(cleanTitle(next))}</div>
-        <div class="why">${why} ・ ${fmtDue(next)}${sizeOf(next) ? ` ・ ${sizeOf(next)}` : ""} ・ ${escapeHtml(next.listTitle)}${tagsOf(next).length ? ` ・ ${tagsOf(next).map(escapeHtml).join(" ")}` : ""}</div>
+        <div class="name">${titleHtml(next)}</div>
+        <div class="why">${nextDetails}</div>
         <div class="acts">
           <button data-action="do-next" data-id="${escapeHtml(next.id)}">これをやる</button>
           <button data-action="done" data-id="${escapeHtml(next.id)}">完了にする</button>
@@ -717,19 +803,19 @@ function renderCompose() {
       const prev = plateItems[i - 1];
       const nextItem = plateItems[i + 1];
       if (i >= 1 && sizeOf(r) !== "小" && prev && sizeOf(prev) !== "小" && nextItem && sizeOf(nextItem) !== "小") {
-        const small = cands.find((c) => sizeOf(c.r) === "小");
+        const small = cands.find((c) => sizeOf(c.r) === "小" && !isSpoilerTask(c.r));
         if (small) {
           breather = `
             <div class="breather">☕ ここで息抜きを挟みませんか —
               <button data-action="insert-breather" data-id="${escapeHtml(small.r.id)}" data-i="${i + 1}">
-                ${escapeHtml(cleanTitle(small.r))}(小)を挿入</button>
+                ${titleHtml(small.r)}(小)を挿入</button>
             </div>`;
         }
       }
       return `
         <div class="plate-item" draggable="true" data-plate-i="${i}">
           <div class="t">
-            <div class="name">${escapeHtml(cleanTitle(r))} ${sizeBadge(r)}${tagBadges(r)}</div>
+            <div class="name">${titleHtml(r)} ${sizeBadge(r)}${tagBadges(r)}</div>
             <div class="meta">${fmtDue(r)}</div>
           </div>
           <button data-action="remove-plate" data-i="${i}">✕</button>
@@ -740,7 +826,7 @@ function renderCompose() {
   dashContentEl.innerHTML = `
     <div class="cardbox muted">
       宣言: 今から ${cap}分${sessionDecl.env ? ` ・ 環境=${escapeHtml(sessionDecl.env)}` : ""}
-      — 皿は自動で仮組み済み(締切不明を必ず1枚混ぜます)。入れ替え・削除は自由。
+      — 皿は自動で仮組み済み(締切不明を必ず1枚混ぜ、非表示タスクは定期的に挿入します)。入れ替え・削除は自由。
     </div>
     <div class="compose">
       <div class="col cardbox">
@@ -751,10 +837,10 @@ function renderCompose() {
             ? cands
                 .map(
                   (c) => `
-          <div class="cand" draggable="true" data-drag-id="${escapeHtml(c.r.id)}">
+          <div class="cand ${isSpoilerTask(c.r) ? "cand-spoiler" : ""}" draggable="true" data-drag-id="${escapeHtml(c.r.id)}">
             <div class="t">
-              <div class="name">${escapeHtml(cleanTitle(c.r))} ${sizeBadge(c.r)}${tagBadges(c.r)}</div>
-              <div class="meta">${fmtDue(c.r)} ${whyBadges(c.why)}</div>
+              <div class="name">${titleHtml(c.r)} ${isSpoilerTask(c.r) ? "" : `${sizeBadge(c.r)}${tagBadges(c.r)}`}</div>
+              <div class="meta">${isSpoilerTask(c.r) ? "皿へ載せると内容を公開" : fmtDue(c.r)} ${whyBadges(c.why)}</div>
             </div>
             <button data-action="add-plate" data-id="${escapeHtml(c.r.id)}">＋皿へ</button>
           </div>`,
@@ -794,13 +880,13 @@ function renderRun() {
     .map((id, i) => {
       const r = byId(id);
       if (!r) return "";
-      return `<div class="run-line ${i === 0 ? "now" : ""}">${i === 0 ? "▶ " : ""}${escapeHtml(cleanTitle(r))} ${sizeBadge(r)}</div>`;
+      return `<div class="run-line ${i === 0 ? "now" : ""}">${i === 0 ? "▶ " : ""}${titleHtml(r, i === 0)} ${sizeBadge(r)}</div>`;
     })
     .join("");
   dashContentEl.innerHTML = `
     <div id="runcard">
       <div class="muted">いまこれ(🚩 着手中は自動で点きます)</div>
-      <div class="name">🚩 ${escapeHtml(cleanTitle(current))}</div>
+      <div class="name">🚩 ${titleHtml(current, true)}</div>
       <div class="muted">${fmtDue(current)}${sizeOf(current) ? ` ・ ${sizeOf(current)}` : ""} ・ ${escapeHtml(current.listTitle)}${tagsOf(current).length ? ` ・ ${tagsOf(current).map(escapeHtml).join(" ")}` : ""}</div>
       <div class="acts">
         <button class="primary" data-action="run-done">完了</button>
@@ -1490,7 +1576,9 @@ function openEditSheet(id: string) {
     const el = $<HTMLInputElement>(sel);
     if (el) el.value = v;
   };
-  setVal("#edit-title", r.title);
+  // The marker is managed by the spoiler switch, not made part of the title
+  // people have to edit by hand.
+  setVal("#edit-title", cleanTitle(r));
   setVal("#edit-notes", r.desc);
   setVal("#edit-size", String(r.priority));
   setVal("#edit-due-date", r.dueDate ? toLocalDatetimeInputValue(new Date(r.dueDate)) : "");
@@ -1518,6 +1606,8 @@ function openEditSheet(id: string) {
   }
   const flaggedInput = $<HTMLInputElement>("#edit-flagged");
   if (flaggedInput) flaggedInput.checked = r.flagged;
+  const spoilerInput = $<HTMLInputElement>("#edit-spoiler");
+  if (spoilerInput) spoilerInput.checked = isSpoilerTask(r);
   const allDayInput = $<HTMLInputElement>("#edit-all-day");
   if (allDayInput) allDayInput.checked = r.allDay;
   const listSelect = $<HTMLSelectElement>("#edit-list-id");
@@ -1563,7 +1653,8 @@ async function saveMeta(id: string, patch: Partial<ProxyMeta>) {
 
 function bindEditSheet() {
   $("#edit-title")?.addEventListener("change", (e) => {
-    void applyEdit({ title: (e.target as HTMLInputElement).value });
+    const spoiler = $<HTMLInputElement>("#edit-spoiler")?.checked ?? false;
+    void applyEdit({ title: spoilerTitle((e.target as HTMLInputElement).value, spoiler) });
   });
   $("#edit-notes")?.addEventListener("change", (e) => {
     void applyEdit({ desc: (e.target as HTMLTextAreaElement).value });
@@ -1573,6 +1664,10 @@ function bindEditSheet() {
   });
   $("#edit-flagged")?.addEventListener("change", (e) => {
     void applyEdit({ flagged: (e.target as HTMLInputElement).checked });
+  });
+  $("#edit-spoiler")?.addEventListener("change", (e) => {
+    if (!editingReminder) return;
+    void applyEdit({ title: spoilerTitle(editingReminder.title, (e.target as HTMLInputElement).checked) });
   });
   $("#edit-due-date")?.addEventListener("change", (e) => {
     const v = (e.target as HTMLInputElement).value;
@@ -1598,11 +1693,12 @@ function bindEditSheet() {
     const { tags, clean } = parseTags(editingReminder.title);
     const nextTags = tags.includes(key) ? tags.filter((t) => t !== key) : [...tags, key];
     const newTitle = `${nextTags.map((t) => `[${t}]`).join("")}${nextTags.length ? " " : ""}${clean}`;
-    void applyEdit({ title: newTitle }).then(() => {
+    const spoiler = $<HTMLInputElement>("#edit-spoiler")?.checked ?? isSpoilerTask(editingReminder);
+    void applyEdit({ title: spoilerTitle(newTitle, spoiler) }).then(() => {
       if (!editingReminder) return;
       renderEditTags(editingReminder);
       const titleInput = $<HTMLInputElement>("#edit-title");
-      if (titleInput) titleInput.value = editingReminder.title;
+      if (titleInput) titleInput.value = cleanTitle(editingReminder);
     });
   });
   // 右クリックで語彙からキーを削除(タイトル内のタグ自体は残る)
@@ -1707,6 +1803,10 @@ function bindEditSheet() {
 /* ---------------- navigation bindings ---------------- */
 
 function bindNavigation() {
+  $("#side-toggle")?.addEventListener("click", () => {
+    userSidebarCollapsed = !userSidebarCollapsed;
+    setSidebarCollapsed(compactWindowQuery.matches || userSidebarCollapsed, true);
+  });
   $("#dashboard-nav-item")?.addEventListener("click", (e) => {
     e.preventDefault();
     if (searchInputEl) searchInputEl.value = "";
