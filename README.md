@@ -77,6 +77,12 @@ want that mode.
   all from the command line.
 - **Session persistence**: logs in once (Apple ID password + 2FA), then reuses
   the encrypted persisted session — no repeated password/2FA prompts.
+- **Windows startup and taskbar guidance**: installed release builds register
+  themselves to start for the current user at sign-in, and the first launch
+  explains how to pin the app to the taskbar.
+- **Local Task Plate recovery**: an in-progress, ordered focus plate (including
+  its selected duration) survives a shutdown and resumes on this PC. It is not
+  stored in iCloud or shared with other devices.
 
 ## Requirements
 
@@ -91,6 +97,23 @@ release target.
 ```
 cargo build --release
 ```
+
+### No-admin Windows development setup
+
+This checkout can be run without installing Node.js, Rust, or a C++ toolchain
+system-wide. After the one-time local setup, use the launcher below; it calls
+the project-local executables under `.tools` directly and does not rely on
+your global `PATH`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\run-gui.ps1
+```
+
+The launcher starts Tauri in development mode and installs the locked frontend
+dependencies on its first run. It uses bundled portable GCC-MinGW and LLVM
+toolchains with a project-local Rust 1.91.1 toolchain, so it does not need an
+administrator-installed MSVC toolchain. Its local tools are intentionally
+ignored by Git.
 
 The first build compiles the bundled `.proto` definitions (for Apple's
 "topotext" CRDT text format) using a vendored `protoc`, so no separate
