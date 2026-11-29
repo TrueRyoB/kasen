@@ -59,6 +59,16 @@ type ProxyStore = {
   lastMetaReminder?: string | null;
   envKeys?: string[];
   excludedLists?: string[];
+  taskPlate?: TaskPlate | null;
+  taskbarPinPromptShown?: boolean;
+};
+
+type TaskPlate = {
+  taskIds: string[];
+  durationMinutes: number;
+  environment?: string | null;
+  phase: "compose" | "run";
+  completedCount: number;
 };
 
 // 属性キーの既定語彙。登録済みキー(U4)があればそちらが正。
@@ -208,6 +218,10 @@ let plateIds: string[] = [];
 let sessionDecl: { min: number; env: string | null } | null = null;
 let runDoneCount = 0;
 let editModeActive = false;
+// The store is loaded before reminders, so defer matching its saved ids to
+// actual cards until the first dashboard fetch completes.
+let savedTaskPlate: TaskPlate | null = null;
+let taskPlateRestorePending = true;
 
 let currentReminders: AggregatedReminder[] = [];
 
@@ -333,12 +347,75 @@ async function loadProxyStore(): Promise<void> {
   metaMap = store.meta ?? {};
   envKeys = store.envKeys ?? [];
   excludedLists = new Set(store.excludedLists ?? []);
+  if (taskPlateRestorePending) savedTaskPlate = store.taskPlate ?? null;
   // 初回だけ既定語彙をストアへ書き込み、以後はストア(proxy_store.json)が
   // 唯一の正になる — ハードコードの解消。ファイルの手編集も有効。
   if (envKeys.length === 0) {
     envKeys = [...DEFAULT_KEYS];
     void invoke("set_env_keys", { keys: envKeys });
   }
+}
+
+function persistTaskPlate() {
+  const taskPlate: TaskPlate | null =
+    (dashMode === "compose" || dashMode === "run") && sessionDecl && plateIds.length > 0
+      ? {
+          taskIds: [...plateIds],
+          durationMinutes: sessionDecl.min,
+          environment: sessionDecl.env,
+          phase: dashMode,
+          completedCount: runDoneCount,
+        }
+      : null;
+  const save = taskPlate
+    ? invoke("set_task_plate", { taskPlate })
+    : invoke("clear_task_plate");
+  void save.catch((err) => console.warn("could not persist Task Plate", err));
+}
+
+function restoreTaskPlate() {
+  if (!taskPlateRestorePending) return;
+  taskPlateRestorePending = false;
+  const saved = savedTaskPlate;
+  savedTaskPlate = null;
+  if (!saved) return;
+  if (saved.phase !== "compose" && saved.phase !== "run") {
+    persistTaskPlate();
+    return;
+  }
+
+  const ids = [...new Set(saved.taskIds)].filter((id) => {
+    const reminder = byId(id);
+    return reminder !== undefined && isTaskCard(reminder);
+  });
+  const duration = Number.isInteger(saved.durationMinutes)
+    ? Math.min(24 * 60, Math.max(1, saved.durationMinutes))
+    : 60;
+  if (ids.length === 0) {
+    persistTaskPlate();
+    return;
+  }
+
+  plateIds = ids;
+  sessionDecl = { min: duration, env: saved.environment ?? null };
+  runDoneCount = Number.isInteger(saved.completedCount) ? Math.max(0, saved.completedCount) : 0;
+  dashMode = saved.phase;
+  // Re-save after discarding reminders completed/deleted elsewhere while the
+  // app was closed, so future launches do not repeatedly attempt to restore them.
+  if (ids.length !== saved.taskIds.length || duration !== saved.durationMinutes) persistTaskPlate();
+  toast("前回のタスク皿を復元しました。");
+}
+
+function promptToPinTaskbarOnce(store: ProxyStore) {
+  if (store.taskbarPinPromptShown || !navigator.userAgent.includes("Windows")) return;
+  // An unpackaged Windows desktop app cannot pin itself; remember that the
+  // explanation was shown and give the user the native Windows steps once.
+  void invoke("mark_taskbar_pin_prompt_shown").catch((err) =>
+    console.warn("could not record taskbar pin prompt", err),
+  );
+  window.setTimeout(() => {
+    window.alert("通知を見逃さないよう、タスクバーの reminder アイコンを右クリックして「タスクバーにピン留めする」を選んでください。");
+  }, 0);
 }
 
 async function fetchAll(): Promise<AggregatedReminder[]> {
@@ -697,6 +774,7 @@ function renderRun() {
   const current = plateIds.length > 0 ? byId(plateIds[0]) : undefined;
   if (!current) {
     dashMode = "finish";
+    persistTaskPlate();
     renderFinish();
     return;
   }
@@ -758,6 +836,7 @@ async function completeReminder(id: string) {
     await withLoading(() => invoke<Reminder>("update_reminder", { reminder: { ...r, ...patch } }));
     allCache = allCache.filter((x) => x.id !== id);
     plateIds = plateIds.filter((x) => x !== id);
+    persistTaskPlate();
     promptNextTask(r);
   } catch (err) {
     await reportMutationError(err, viewErrorEl);
@@ -797,6 +876,7 @@ function bindDashActions() {
         sessionDecl = { min, env };
         autoComposePlate();
         dashMode = "compose";
+        persistTaskPlate();
         renderDash();
         break;
       }
@@ -807,6 +887,7 @@ function bindDashActions() {
         sessionDecl = { min: sizeWeight(r), env: null };
         runDoneCount = 0;
         dashMode = "run";
+        persistTaskPlate();
         void ensureFlagged(r, true);
         renderDash();
         break;
@@ -816,19 +897,23 @@ function bindDashActions() {
         break;
       case "add-plate":
         if (!plateIds.includes(id)) plateIds.push(id);
+        persistTaskPlate();
         renderCompose();
         break;
       case "remove-plate":
         plateIds.splice(Number(target.dataset.i ?? "-1"), 1);
+        persistTaskPlate();
         renderCompose();
         break;
       case "insert-breather":
         if (!plateIds.includes(id)) plateIds.splice(Number(target.dataset.i ?? "0"), 0, id);
+        persistTaskPlate();
         renderCompose();
         break;
       case "start-run": {
         runDoneCount = 0;
         dashMode = "run";
+        persistTaskPlate();
         const first = plateIds.length > 0 ? byId(plateIds[0]) : undefined;
         if (first) void ensureFlagged(first, true);
         renderDash();
@@ -836,6 +921,7 @@ function bindDashActions() {
       }
       case "cancel-compose":
         dashMode = "idle";
+        persistTaskPlate();
         renderDash();
         break;
       case "run-done": {
@@ -855,22 +941,27 @@ function bindDashActions() {
         const skipped = skippedId ? byId(skippedId) : undefined;
         if (skipped) void ensureFlagged(skipped, false);
         toast("スキップしました(このセッションでは勧めません)");
+        persistTaskPlate();
         renderDash();
         break;
       }
       case "run-stop":
         dashMode = "idle";
+        persistTaskPlate();
         renderDash();
         break;
       case "finish-done":
         dashMode = "idle";
         plateIds = [];
         sessionDecl = null;
+        persistTaskPlate();
         renderDash();
         break;
       case "finish-again":
         dashMode = "idle";
         plateIds = [];
+        sessionDecl = null;
+        persistTaskPlate();
         renderDash();
         $<HTMLSelectElement>("#d-min")?.focus();
         break;
@@ -933,6 +1024,7 @@ function bindDashDnD() {
     }
     dragCandidateId = null;
     dragPlateIndex = null;
+    persistTaskPlate();
     renderCompose();
   });
 }
@@ -1199,6 +1291,7 @@ async function selectDashboard() {
   try {
     await loadProxyStore();
     await fetchAll();
+    restoreTaskPlate();
     renderDash();
   } catch (err) {
     if (viewErrorEl) viewErrorEl.textContent = friendlyError(err);
@@ -1724,6 +1817,14 @@ async function boot() {
   bindLoginForm();
   bindTwoFactorForm();
   setStatus("<p>セッションを確認しています…</p>");
+
+  try {
+    promptToPinTaskbarOnce(await invoke<ProxyStore>("get_proxy_store"));
+  } catch (err) {
+    // This is only a one-time convenience hint; continue to login normally
+    // if the local configuration directory is not available yet.
+    console.warn("could not check taskbar pin prompt", err);
+  }
 
   const appleId = await invoke<string | null>("get_persisted_apple_id");
   if (!appleId) {

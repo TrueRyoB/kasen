@@ -9,11 +9,13 @@ edition = "2021"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [lib]
-# The `_lib` suffix may seem redundant but it is necessary
-# to make the lib name unique and wouldn't conflict with the bin name.
-# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+# The `_lib` suffix may seem redundant but it is necessary to make the lib
+# name unique and avoid conflicting with the binary name on Windows.
 name = "gui_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# The desktop binary links this crate as an rlib. Building a cdylib/staticlib
+# needlessly exports the whole Tauri dependency graph; on Windows this exceeds
+# the PE format's 65,535-export limit before the desktop executable is built.
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

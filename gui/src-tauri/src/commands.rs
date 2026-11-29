@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
-use reminder_core::proxy_store::{self, ProxyMeta, ProxyStore};
+use reminder_core::proxy_store::{self, ProxyMeta, ProxyStore, TaskPlate};
 use reminder_core::reminders::{Reminder, RemindersList};
 use reminder_core::{auth, bootstrap, reminders, session_store};
 use serde::Serialize;
@@ -204,6 +204,38 @@ pub async fn create_reminder(
 pub fn get_proxy_store() -> Result<ProxyStore, String> {
     let dir = session_store::data_dir().map_err(|e| e.to_string())?;
     Ok(proxy_store::load(&dir))
+}
+
+/// Save the active Task Plate locally. The reminders themselves remain in
+/// CloudKit; this only retains the user's ordered, PC-local focus plan.
+#[tauri::command]
+pub fn set_task_plate(task_plate: TaskPlate) -> Result<(), String> {
+    let dir = session_store::data_dir().map_err(|e| e.to_string())?;
+    proxy_store::with_store(&dir, |store| {
+        store.task_plate = Some(task_plate);
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// Remove a Task Plate after the user explicitly finishes or abandons it.
+#[tauri::command]
+pub fn clear_task_plate() -> Result<(), String> {
+    let dir = session_store::data_dir().map_err(|e| e.to_string())?;
+    proxy_store::with_store(&dir, |store| {
+        store.task_plate = None;
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// Mark the one-time taskbar-pinning explanation as shown. Windows desktop
+/// apps cannot silently pin themselves, so the UI provides instructions once.
+#[tauri::command]
+pub fn mark_taskbar_pin_prompt_shown() -> Result<(), String> {
+    let dir = session_store::data_dir().map_err(|e| e.to_string())?;
+    proxy_store::with_store(&dir, |store| {
+        store.taskbar_pin_prompt_shown = true;
+    })
+    .map_err(|e| e.to_string())
 }
 
 /// Replace the registered attribute-key vocabulary (U4). The tags

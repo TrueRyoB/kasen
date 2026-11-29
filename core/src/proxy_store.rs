@@ -66,6 +66,27 @@ impl ProxyMeta {
     }
 }
 
+/// The locally-resumable state of the dashboard's Task Plate. This is kept
+/// alongside the other proxy-local settings rather than in CloudKit: a plate
+/// is a short-lived plan for this PC, not a change to an iCloud reminder.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskPlate {
+    /// Ordered reminder ids. The first id is the current task while running.
+    #[serde(default)]
+    pub task_ids: Vec<String>,
+    /// The duration selected when the user declared the session.
+    pub duration_minutes: u32,
+    /// Optional environment/tag selected for the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<String>,
+    /// Either `"compose"` (the user is arranging the plate) or `"run"`.
+    pub phase: String,
+    /// Number of tasks completed in the current run before it was saved.
+    #[serde(default)]
+    pub completed_count: u32,
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyStore {
@@ -88,6 +109,13 @@ pub struct ProxyStore {
     /// 対応しないリスト)。サイドバーのアイコンクリックでトグルされる。
     #[serde(default)]
     pub excluded_lists: HashSet<String>,
+    /// In-progress Task Plate. This remains local to the PC and is cleared
+    /// only when the user explicitly abandons or finishes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_plate: Option<TaskPlate>,
+    /// Prevents repeatedly showing the one-time Windows taskbar-pinning hint.
+    #[serde(default)]
+    pub taskbar_pin_prompt_shown: bool,
 }
 
 fn store_path(dir: &Path) -> PathBuf {
@@ -118,6 +146,42 @@ pub fn with_store<T>(dir: &Path, f: impl FnOnce(&mut ProxyStore) -> T) -> Result
     let out = f(&mut store);
     save(dir, &store)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ProxyStore, TaskPlate};
+
+    #[test]
+    fn task_plate_round_trips_as_local_store_data() {
+        let store = ProxyStore {
+            task_plate: Some(TaskPlate {
+                task_ids: vec!["first".into(), "second".into()],
+                duration_minutes: 60,
+                environment: Some("PC".into()),
+                phase: "run".into(),
+                completed_count: 1,
+            }),
+            ..ProxyStore::default()
+        };
+
+        let restored: ProxyStore = serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+        let plate = restored.task_plate.expect("task plate should be retained");
+        assert_eq!(plate.task_ids.len(), 2);
+        assert_eq!(plate.task_ids[0], "first");
+        assert_eq!(plate.task_ids[1], "second");
+        assert_eq!(plate.duration_minutes, 60);
+        assert_eq!(plate.environment.as_deref(), Some("PC"));
+        assert_eq!(plate.phase, "run");
+        assert_eq!(plate.completed_count, 1);
+    }
+
+    #[test]
+    fn older_store_without_retention_fields_still_loads() {
+        let store: ProxyStore = serde_json::from_str("{\"meta\":{}}").unwrap();
+        assert!(store.task_plate.is_none());
+        assert!(!store.taskbar_pin_prompt_shown);
+    }
 }
 
 const BACKUP_KEEP: usize = 5;

@@ -8,6 +8,36 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{Manager, WindowEvent};
 use tauri_plugin_window_state::{AppHandleExt as _, StateFlags};
 
+/// Register the installed release executable to start for the current Windows
+/// user. This deliberately uses the standard Run key rather than adding a
+/// dependency just for one registry value.
+#[cfg(all(windows, not(debug_assertions)))]
+fn enable_windows_auto_start() -> std::io::Result<()> {
+    let executable = std::env::current_exe()?;
+    let command = format!("\"{}\"", executable.display());
+    let output = std::process::Command::new("reg")
+        .args([
+            "add",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "reminder",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &command,
+            "/f",
+        ])
+        .output()?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        ))
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     // Defaults to "info" (rather than requiring RUST_LOG) so the QA-A
@@ -74,11 +104,20 @@ pub fn run() {
             commands::delete_reminder,
             commands::reorder_list,
             commands::get_proxy_store,
+            commands::set_task_plate,
+            commands::clear_task_plate,
+            commands::mark_taskbar_pin_prompt_shown,
             commands::set_proxy_meta,
             commands::set_env_keys,
             commands::set_list_excluded,
         ])
         .setup(|app| {
+            // Do not register a transient `cargo tauri dev` binary. Installed
+            // release builds start automatically after the next Windows sign-in.
+            #[cfg(all(windows, not(debug_assertions)))]
+            if let Err(error) = enable_windows_auto_start() {
+                tracing::warn!(%error, "could not enable automatic startup");
+            }
             let quit_item = MenuItem::with_id(app, "quit", "終了", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&quit_item])?;
 
