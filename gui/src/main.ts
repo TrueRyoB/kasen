@@ -397,6 +397,10 @@ function tagBadges(r: Reminder): string {
 let upcomingListId: string | null = null;
 let taskListId: string | null = null;
 let routineListId: string | null = null;
+// Fetching every collection at once can overwhelm both CloudKit and the
+// WebView on accounts with many lists. Keep the UI responsive without
+// changing the data returned or the order in which it is rendered.
+const MAX_CONCURRENT_LIST_FETCHES = 4;
 
 async function loadLists(): Promise<void> {
   cachedLists = await invoke<RemindersList[]>("list_lists");
@@ -491,15 +495,21 @@ function promptToPinTaskbarOnce(store: ProxyStore) {
 }
 
 async function fetchAll(): Promise<AggregatedReminder[]> {
-  const perList = await Promise.all(
-    cachedLists.map(async (list) => {
-      const items = await invoke<Reminder[]>("list_reminders", {
-        listId: list.id,
-        includeCompleted: false,
-      });
-      return items.map((r) => ({ ...r, listTitle: list.title }));
-    }),
-  );
+  const perList: AggregatedReminder[][] = [];
+  for (let start = 0; start < cachedLists.length; start += MAX_CONCURRENT_LIST_FETCHES) {
+    const batch = cachedLists.slice(start, start + MAX_CONCURRENT_LIST_FETCHES);
+    perList.push(
+      ...(await Promise.all(
+        batch.map(async (list) => {
+          const items = await invoke<Reminder[]>("list_reminders", {
+            listId: list.id,
+            includeCompleted: false,
+          });
+          return items.map((r) => ({ ...r, listTitle: list.title }));
+        }),
+      )),
+    );
+  }
   allCache = perList.flat();
   return allCache;
 }

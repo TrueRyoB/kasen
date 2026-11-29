@@ -8,6 +8,12 @@
 use anyhow::{anyhow, bail, Context, Result};
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::collections::HashSet;
+
+// A normal CloudKit response needs only a handful of pages. This high ceiling
+// still permits unusually large accounts while preventing a malformed or
+// repeating server cursor from consuming memory indefinitely.
+const MAX_PAGINATION_PAGES: usize = 10_000;
 
 pub struct CloudKitClient {
     http: Client,
@@ -86,8 +92,14 @@ impl CloudKitClient {
     ) -> Result<Vec<Value>> {
         let mut all_records = Vec::new();
         let mut continuation: Option<String> = None;
+        let mut seen_continuations = HashSet::new();
+        let mut page_count = 0usize;
 
         loop {
+            page_count += 1;
+            if page_count > MAX_PAGINATION_PAGES {
+                bail!("query exceeded {MAX_PAGINATION_PAGES} pages; refusing unbounded pagination");
+            }
             let mut query = json!({ "recordType": record_type });
             if let Some(f) = &filter_by {
                 query["filterBy"] = f.clone();
@@ -110,6 +122,13 @@ impl CloudKitClient {
                 .get("continuationMarker")
                 .and_then(Value::as_str)
                 .map(str::to_string);
+            if let Some(marker) = &continuation {
+                if !seen_continuations.insert(marker.clone()) {
+                    bail!(
+                        "query returned a repeated continuation marker; refusing unbounded pagination"
+                    );
+                }
+            }
             if continuation.is_none() {
                 break;
             }
@@ -156,8 +175,16 @@ impl CloudKitClient {
     ) -> Result<(Vec<Value>, Option<String>)> {
         let mut all_records = Vec::new();
         let mut sync_token = sync_token.map(str::to_string);
+        let mut seen_sync_tokens = sync_token.iter().cloned().collect::<HashSet<_>>();
+        let mut page_count = 0usize;
 
         loop {
+            page_count += 1;
+            if page_count > MAX_PAGINATION_PAGES {
+                bail!(
+                    "changes/zone exceeded {MAX_PAGINATION_PAGES} pages; refusing unbounded pagination"
+                );
+            }
             let mut zone_req = json!({
                 "zoneID": self.zone_id_json(),
                 "desiredRecordTypes": desired_record_types,
@@ -181,7 +208,7 @@ impl CloudKitClient {
                 all_records.extend(records.iter().cloned());
             }
 
-            sync_token = zone
+            let next_sync_token = zone
                 .get("syncToken")
                 .and_then(Value::as_str)
                 .map(str::to_string);
@@ -189,6 +216,17 @@ impl CloudKitClient {
                 .get("moreComing")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            if more_coming {
+                let Some(token) = next_sync_token.as_ref() else {
+                    bail!("changes/zone reported more pages without a sync token");
+                };
+                if !seen_sync_tokens.insert(token.clone()) {
+                    bail!(
+                        "changes/zone returned a repeated sync token; refusing unbounded pagination"
+                    );
+                }
+            }
+            sync_token = next_sync_token;
             if !more_coming {
                 break;
             }

@@ -181,7 +181,12 @@ async fn process_upcoming(
         };
         let offset = meta.and_then(|m| m.due_offset_days);
         let spawn_due = offset.map(|d| due + chrono::Duration::days(d));
-        reminders
+        // The source must be re-armed or completed after the child is made.
+        // If that update fails, immediately soft-delete the child so the next
+        // poll cannot create another visible duplicate from the same source.
+        // This compensating action preserves the existing create-first flow:
+        // a transient failure creating the child never consumes the source.
+        let created = reminders
             .create(
                 &target,
                 &r.title,
@@ -192,7 +197,6 @@ async fn process_upcoming(
                 spawn_due.is_some(), // 締切は終日=鳴らない担体で持つ
             )
             .await?;
-        spawned += 1;
 
         let repeat = meta.and_then(|m| m.repeat_days).unwrap_or(0);
         let mut card = r.clone();
@@ -207,8 +211,18 @@ async fn process_upcoming(
             card.completed = true;
         }
         if let Err(e) = reminders.update(&card).await {
-            tracing::warn!(error = %e, id = %card.id, "failed to re-arm/complete upcoming card");
+            tracing::warn!(error = %e, id = %card.id, "failed to re-arm/complete upcoming card; removing spawned card to prevent a duplicate");
+            if let Err(cleanup_error) = reminders.delete(&created).await {
+                tracing::error!(
+                    error = %cleanup_error,
+                    created_id = %created.id,
+                    source_id = %card.id,
+                    "failed to remove spawned card after source re-arm failure; a duplicate may require manual cleanup"
+                );
+            }
+            continue;
         }
+        spawned += 1;
     }
     Ok(spawned)
 }

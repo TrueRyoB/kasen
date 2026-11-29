@@ -120,9 +120,13 @@ pub fn run() {
             }
             let quit_item = MenuItem::with_id(app, "quit", "終了", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&quit_item])?;
+            let icon = app
+                .default_window_icon()
+                .cloned()
+                .ok_or_else(|| std::io::Error::other("default window icon is unavailable"))?;
 
             TrayIconBuilder::new()
-                .icon(app.default_window_icon().cloned().unwrap())
+                .icon(icon)
                 .menu(&menu)
                 .on_menu_event(|app, event| {
                     if event.id() == "quit" {
@@ -181,5 +185,5 @@ pub fn run() {
             }
         })
         .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .unwrap_or_else(|error| tracing::error!(%error, "error while running tauri application"));
 }

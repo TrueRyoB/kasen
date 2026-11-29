@@ -80,7 +80,7 @@ enum Commands {
         /// Poll interval in seconds. Every poll re-fetches all lists and all
         /// reminders in each list (no incremental sync yet), so keep this
         /// generous to avoid hammering the API / risking rate limits.
-        #[arg(long, default_value_t = 300)]
+        #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..))]
         interval_secs: u64,
     },
 }
