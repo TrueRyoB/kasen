@@ -331,15 +331,27 @@ function tagBadges(r: Reminder): string {
 
 /* ---------------- data loading ---------------- */
 
-// U1/U2: "upcoming" という名のリストは待機庫。ここのカードは参照面に出ない。
+// Creation is deliberately routed to these three user-owned collections. The
+// quick-add forms never ask for a collection: one-time work goes to 課題,
+// routines go to 習慣, and work that is not available yet waits in upcoming.
 let upcomingListId: string | null = null;
+let taskListId: string | null = null;
+let routineListId: string | null = null;
 
 async function loadLists(): Promise<void> {
   cachedLists = await invoke<RemindersList[]>("list_lists");
   upcomingListId = cachedLists.find((l) => l.title.trim().toLowerCase() === "upcoming")?.id ?? null;
+  taskListId = cachedLists.find((l) => l.title.trim() === "課題")?.id ?? null;
+  routineListId = cachedLists.find((l) => l.title.trim() === "習慣")?.id ?? null;
   const laterBtn = $("#quick-later-btn");
-  if (laterBtn) laterBtn.style.display = upcomingListId ? "" : "none";
+  if (laterBtn) laterBtn.style.display = upcomingListId && routineListId ? "" : "none";
   renderListsNav();
+}
+
+function requireCollection(id: string | null, title: string): string | null {
+  if (id) return id;
+  toast(`iOS Reminders で「${title}」リストを作成してからもう一度お試しください`);
+  return null;
 }
 
 async function loadProxyStore(): Promise<void> {
@@ -1042,41 +1054,53 @@ function listOptionsHtml(preferredId?: string): string {
     .join("");
 }
 
-function openQuick(kind: QuickKind, opt: { heading?: string; listId?: string } = {}) {
+function deviceTimeZone(): string {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || "the device time zone";
+}
+
+// A datetime-local input deliberately has no offset.  Constructing a Date
+// from it interprets the wall-clock value in the time zone configured on this
+// PC, then serializes that instant for CloudKit as UTC.
+function deviceLocalDateTimeToIso(value: string): string {
+  return new Date(value).toISOString();
+}
+
+function deviceLocalDateToIso(value: string): string {
+  return deviceLocalDateTimeToIso(`${value}T00:00`);
+}
+
+function deviceTimeZoneHint(): string {
+  return `Times use this device's time zone: ${escapeHtml(deviceTimeZone())}.`;
+}
+
+function openQuick(kind: QuickKind, opt: { heading?: string } = {}) {
   if (!quickrowEl || cachedLists.length === 0) return;
-  const preferred = opt.listId ?? (currentView.kind === "list" ? currentView.id : undefined);
   const head = opt.heading ? `<span class="quick-heading">${escapeHtml(opt.heading)}</span>` : "";
   const sizeSel = `<select id="q-size" title="所要時間"><option value="9">小</option><option value="5" selected>中</option><option value="1">大</option></select>`;
-  const listSel = `<select id="q-list">${listOptionsHtml(preferred)}</select>`;
 
   let inner = "";
   if (kind === "task") {
     inner = `${head}<b>やること</b>
       <input type="text" id="q-title" placeholder="タイトル(Enterで追加)" />
-      ${listSel}${sizeSel}
+      ${sizeSel}
       <input type="date" id="q-due" title="任意: 開始日(その日まで待機)" />
       <button class="primary" id="q-submit">追加</button>
       <button class="ghostbtn" id="q-close">閉じる</button>
-      <span class="quick-hint">開始日なしなら行き先へすぐ追加します。開始日を付けると upcoming で静かに待機し、その日に行き先リストへ現れます。</span>`;
+      <span class="quick-hint">開始日なしなら「課題」へ追加します。開始日を付けると upcoming で待機し、その日に「課題」へ現れます。</span>`;
   } else if (kind === "remind") {
     inner = `${head}<b>リマインド</b>
       <input type="text" id="q-title" placeholder="タイトル" />
-      ${listSel}${sizeSel}
+      ${sizeSel}
       <input type="datetime-local" id="q-due" />
       <button class="primary" id="q-submit">追加</button>
       <button class="ghostbtn" id="q-close">閉じる</button>
-      <span class="quick-hint">この時刻に鳴ります(iOS でも)。</span>`;
+      <span class="quick-hint">「課題」に追加し、この時刻に鳴ります(iOS でも)。${deviceTimeZoneHint()}</span>`;
   } else if (kind === "later") {
-    const targets = cachedLists.filter((l) => l.id !== upcomingListId);
     inner = `${head}<b>習慣</b>
       <input type="text" id="q-title" placeholder="タイトル([属性]込みで書けます)" />
       ${sizeSel}
       開始日 <input type="date" id="q-due" />
-      行き先 <select id="q-target">${targets
-        .map((l) => `<option value="${escapeHtml(l.id)}">${escapeHtml(l.title)}</option>`)
-        .join("")}</select>
       <select id="q-repeat">
-        <option value="0">一回きり</option>
         <option value="1">毎日</option>
         <option value="7" selected>毎週</option>
         <option value="14">隔週</option>
@@ -1085,11 +1109,10 @@ function openQuick(kind: QuickKind, opt: { heading?: string; listId?: string } =
       開始後の締切+<input type="number" id="q-offset" min="0" step="1" style="width:56px" />日
       <button class="primary" id="q-submit">習慣として置く</button>
       <button class="ghostbtn" id="q-close">閉じる</button>
-      <span class="quick-hint">開始日が来るまで待機し、その日に行き先リストへ現れます(それまで参照面には出ません)。繰り返しなら発火後に次回へ自動で再装填。開始後の締切+N日は空なら締切不明のまま産みます。</span>`;
+      <span class="quick-hint">開始日まで upcoming で待機し、その日に「習慣」へ現れます。以後は選んだ間隔で繰り返します。</span>`;
   } else {
     inner = `${head}<b>イベント</b>
       <input type="text" id="q-title" placeholder="行事名(例: 面接(C社))" />
-      ${listSel}
       <input type="datetime-local" id="q-due" title="行事時刻" />
       ${LADDER.map(
         (l) =>
@@ -1097,7 +1120,7 @@ function openQuick(kind: QuickKind, opt: { heading?: string; listId?: string } =
       ).join("")}
       <button class="primary" id="q-submit">一括作成</button>
       <button class="ghostbtn" id="q-close">閉じる</button>
-      <span class="quick-hint">本番まで段階的に鳴ります。行事カード1枚+時点カードN枚を生成します(時点カードは発火後に自動完了)。</span>`;
+      <span class="quick-hint">「課題」に追加します。本番まで段階的に鳴ります。${deviceTimeZoneHint()}</span>`;
   }
   quickrowEl.dataset.kind = kind;
   quickrowEl.innerHTML = inner;
@@ -1124,32 +1147,30 @@ async function submitQuick() {
   if (!quickrowEl) return;
   const kind = quickrowEl.dataset.kind as QuickKind | undefined;
   const title = $<HTMLInputElement>("#q-title")?.value.trim() ?? "";
-  const listId = $<HTMLSelectElement>("#q-list")?.value ?? "";
   if (!kind || !title) return;
-  if (kind !== "later" && !listId) return;
   const priority = Number($<HTMLSelectElement>("#q-size")?.value ?? "0");
 
   try {
     if (kind === "later") {
       // U1/U2: upcoming に「タスク定義」を置く。発火は watch.rs が担う。
-      if (!upcomingListId) return;
+      const upcomingId = requireCollection(upcomingListId, "upcoming");
+      const target = requireCollection(routineListId, "習慣");
+      if (!upcomingId || !target) return;
       const d = $<HTMLInputElement>("#q-due")?.value ?? "";
       if (!d) {
         toast("開始日を入れてください");
         return;
       }
-      const target = $<HTMLSelectElement>("#q-target")?.value ?? "";
       const repeat = Number($<HTMLSelectElement>("#q-repeat")?.value ?? "0");
       const offsetRaw = $<HTMLInputElement>("#q-offset")?.value ?? "";
-      if (!target) return;
       await withLoading(async () => {
         const card = await invoke<Reminder>("create_reminder", {
-          listId: upcomingListId,
+          listId: upcomingId,
           title,
           notes: "",
           priority,
           flagged: false,
-          dueDate: new Date(`${d}T00:00`).toISOString(),
+          dueDate: deviceLocalDateToIso(d),
           allDay: true, // 開始日は鳴らない担体で持つ
         });
         const meta: ProxyMeta = { targetList: target };
@@ -1158,34 +1179,32 @@ async function submitQuick() {
         await invoke("set_proxy_meta", { id: card.id, meta });
         metaMap[card.id] = meta;
       });
-      toast("習慣として置きました(開始日に行き先リストへ現れます)");
+      toast("習慣として置きました(開始日に「習慣」へ現れます)");
     } else if (kind === "task") {
       const d = $<HTMLInputElement>("#q-due")?.value ?? "";
-      if (listId === upcomingListId) {
-        toast("行き先には upcoming 以外のリストを選んでください");
-        return;
-      }
+      const taskId = requireCollection(taskListId, "課題");
+      if (!taskId) return;
       if (!d) {
         await withLoading(() => invoke("create_reminder", {
-          listId, title, notes: "", priority, flagged: false, dueDate: null, allDay: false,
+          listId: taskId, title, notes: "", priority, flagged: false, dueDate: null, allDay: false,
         }));
       } else {
-        if (!upcomingListId) {
-          toast("開始日つきのやることには、iOSで「upcoming」リストを先に作成してください");
-          return;
-        }
+        const upcomingId = requireCollection(upcomingListId, "upcoming");
+        if (!upcomingId) return;
         await withLoading(async () => {
           const card = await invoke<Reminder>("create_reminder", {
-            listId: upcomingListId, title, notes: "", priority, flagged: false,
-            dueDate: new Date(`${d}T00:00`).toISOString(), allDay: true,
+            listId: upcomingId, title, notes: "", priority, flagged: false,
+            dueDate: deviceLocalDateToIso(d), allDay: true,
           });
-          const meta: ProxyMeta = { targetList: listId };
+          const meta: ProxyMeta = { targetList: taskId };
           await invoke("set_proxy_meta", { id: card.id, meta });
           metaMap[card.id] = meta;
         });
         toast("開始日まで待機します。当日に行き先リストへ現れます");
       }
     } else if (kind === "remind") {
+      const taskId = requireCollection(taskListId, "課題");
+      if (!taskId) return;
       const d = $<HTMLInputElement>("#q-due")?.value ?? "";
       if (!d) {
         toast("日時を入れてください");
@@ -1193,29 +1212,31 @@ async function submitQuick() {
       }
       await withLoading(() =>
         invoke("create_reminder", {
-          listId,
+          listId: taskId,
           title,
           notes: "",
           priority,
           flagged: false,
-          dueDate: new Date(d).toISOString(),
+          dueDate: deviceLocalDateTimeToIso(d),
           allDay: false,
         }),
       );
     } else {
+      const taskId = requireCollection(taskListId, "課題");
+      if (!taskId) return;
       const d = $<HTMLInputElement>("#q-due")?.value ?? "";
       if (!d) {
         toast("行事時刻を入れてください");
         return;
       }
-      const eventTime = new Date(d);
+      const eventTime = new Date(deviceLocalDateTimeToIso(d));
       const ladderMins = Array.from(document.querySelectorAll<HTMLInputElement>(".q-lad:checked")).map((c) =>
         Number(c.value),
       );
       const group = crypto.randomUUID();
       await withLoading(async () => {
         const main = await invoke<Reminder>("create_reminder", {
-          listId,
+          listId: taskId,
           title,
           notes: "",
           priority: priority || 5,
@@ -1228,7 +1249,7 @@ async function submitQuick() {
         for (const min of ladderMins) {
           const ladderDef = LADDER.find((l) => l.min === min);
           const signal = await invoke<Reminder>("create_reminder", {
-            listId,
+            listId: taskId,
             title: `${title}まで${ladderDef?.label.replace("前", "") ?? `${min}分`}`,
             notes: "",
             priority: 9,
@@ -1254,7 +1275,6 @@ async function submitQuick() {
 function promptNextTask(completed: Reminder) {
   openQuick("task", {
     heading: `「${completed.title}」を完了しました。次のタスクを追加しますか?`,
-    listId: completed.listId,
   });
 }
 
@@ -1474,6 +1494,8 @@ function openEditSheet(id: string) {
   setVal("#edit-notes", r.desc);
   setVal("#edit-size", String(r.priority));
   setVal("#edit-due-date", r.dueDate ? toLocalDatetimeInputValue(new Date(r.dueDate)) : "");
+  const timeZoneHint = $("#edit-time-zone");
+  if (timeZoneHint) timeZoneHint.textContent = `Times use this device's time zone: ${deviceTimeZone()}.`;
   setVal("#edit-cls", meta.cls ?? "");
   setVal("#edit-purpose", meta.purpose ?? "");
   renderEditTags(r);
@@ -1554,7 +1576,7 @@ function bindEditSheet() {
   });
   $("#edit-due-date")?.addEventListener("change", (e) => {
     const v = (e.target as HTMLInputElement).value;
-    void applyEdit({ dueDate: v ? new Date(v).toISOString() : null });
+    void applyEdit({ dueDate: v ? deviceLocalDateTimeToIso(v) : null });
   });
   $("#edit-all-day")?.addEventListener("change", (e) => {
     void applyEdit({ allDay: (e.target as HTMLInputElement).checked });

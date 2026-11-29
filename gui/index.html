@@ -24,7 +24,7 @@
         <button class="qbtn" id="quick-task-btn" title="鳴りません">＋やること</button>
         <button class="qbtn" id="quick-remind-btn" title="その時刻に鳴ります">＋リマインド</button>
         <button class="qbtn" id="quick-event-btn" title="本番まで段階的に鳴ります">＋イベント</button>
-        <button class="qbtn" id="quick-later-btn" title="その時にならないと着手できないタスク。開始日が来たら行き先リストに現れます" style="display: none">＋習慣</button>
+        <button class="qbtn" id="quick-later-btn" title="繰り返すタスク。開始日まで upcoming で待機し、当日から習慣に現れます" style="display: none">＋習慣</button>
       </div>
       <!-- クイック投函行: 通常フロー配置なのでヘッダーに隠れない -->
       <div id="quickrow"></div>
@@ -99,6 +99,7 @@
       <div class="frow">
         <label>日時 / 開始日</label>
         <input id="edit-due-date" type="datetime-local" />
+        <span id="edit-time-zone" class="hint"></span>
       </div>
       <div class="frow">
         <label>終日</label>
