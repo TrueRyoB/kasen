@@ -102,8 +102,55 @@ pub fn send(title: &str, body: &str) -> Result<()> {
     Ok(())
 }
 
+/// Send a reminder toast which can take the user back to the app while it is
+/// running. The callback is local process state only; it never reads or
+/// writes reminder data. A body click and the explicit button both count as
+/// activation on Windows.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn send_with_activation(
+    title: &str,
+    body: &str,
+    on_activate: impl Fn() + Send + Sync + 'static,
+) -> Result<()> {
+    #[cfg(windows)]
+    register_windows_aumid().context("failed to register Windows toast identity")?;
+
+    let mut notification = notify_rust::Notification::new();
+    notification
+        .appname("iCloud Reminders")
+        .summary(title)
+        .body(body);
+    #[cfg(windows)]
+    notification.app_id(WINDOWS_AUMID);
+
+    let handle = notification
+        .show()
+        .map_err(|error| anyhow::anyhow!("failed to show desktop notification: {error}"))?;
+    std::thread::spawn(move || {
+        let _ = handle.wait_for_response(|response: &notify_rust::NotificationResponse| {
+            if matches!(
+                response,
+                notify_rust::NotificationResponse::Default
+                    | notify_rust::NotificationResponse::Action(_)
+            ) {
+                on_activate();
+            }
+        });
+    });
+    Ok(())
+}
+
 /// Linux and other platforms have no supported notification backend yet.
 #[cfg(not(any(windows, target_os = "macos")))]
 pub fn send(_: &str, _: &str) -> Result<()> {
     anyhow::bail!("desktop notifications are not implemented for this platform")
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn send_with_activation(
+    title: &str,
+    body: &str,
+    _: impl Fn() + Send + Sync + 'static,
+) -> Result<()> {
+    send(title, body)
 }

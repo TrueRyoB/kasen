@@ -12,6 +12,10 @@
       <button class="nav" id="dashboard-nav-item">
         <span class="list-badge" style="background-color: #34c759">🏠</span>ダッシュボード
       </button>
+      <button class="nav" id="acknowledgements-nav-item" style="display: none">
+        <span class="list-badge" style="background-color: #ff9500">🔔</span>受け取り確認
+        <span class="count" id="acknowledgements-count"></span>
+      </button>
       <div class="side-sect">マイリスト</div>
       <div id="lists-list"></div>
       <div id="lists-error" class="err"></div>
@@ -42,6 +46,7 @@
     </div>
 
     <div id="overlay"></div>
+    <div id="completion-pause" aria-hidden="true"><div class="completion-ring"></div></div>
 
     <div class="sheet" id="login-sheet">
       <h3>Apple IDでログイン</h3>
@@ -96,6 +101,16 @@
           <option value="9">小</option>
         </select>
         <span class="hint">旧「優先度」を転用(義務は皆平等)</span>
+      </div>
+      <div class="frow cognitive-load-field">
+        <label>認知負荷</label>
+        <select id="edit-cognitive-load">
+          <option value="">未設定</option>
+          <option value="1">軽い</option>
+          <option value="2">中くらい</option>
+          <option value="3">重い</option>
+        </select>
+        <span class="hint">自動で皿を組むときの負荷バランスにだけ使います</span>
       </div>
       <div class="frow">
         <label>日時 / 開始日</label>

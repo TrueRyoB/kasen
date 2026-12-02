@@ -47,6 +47,7 @@ body {
 }
 button { font: inherit; cursor: pointer; border: none; background: none; color: inherit; }
 input, select, textarea { font: inherit; color: inherit; }
+.cognitive-load-field, #q-cognitive-load { display: none; }
 .err { color: var(--red); font-size: 13px; padding: 4px 0; }
 
 /* ---- sidebar(常設) ---- */
@@ -394,6 +395,21 @@ body.side-collapsed #side {
 #runcard .name { font-size: 20px; font-weight: 700; margin: 4px 0 8px; }
 #runcard .acts { display: flex; gap: 8px; margin-top: 14px; flex-wrap: wrap; }
 .run-lines { max-height: 320px; overflow-y: auto; }
+.ack-list { display: grid; gap: 8px; margin-top: 10px; max-height: 52vh; overflow-y: auto; padding-right: 2px; }
+.ack-screen { max-width: 720px; }
+.ack-heading { margin-bottom: 16px; }
+.ack-heading h2 { margin: 0 0 4px; font-size: 20px; }
+.ack-plate-summary { margin: 0 0 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; color: var(--sub); font-size: 13px; }
+.ack-item { display: flex; gap: 12px; align-items: center; padding: 14px; margin: 0; }
+.ack-item .t { flex: 1; min-width: 0; }
+.ack-footer { margin-top: 6px; font-size: 12px; color: var(--sub); }
+.ack-footer.too-old { color: var(--red); }
+.ack-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.donebtn { background: rgba(52, 199, 89, 0.14); color: #248a3d; border: 1px solid rgba(52, 199, 89, 0.38); border-radius: 10px; padding: 8px 12px; font-weight: 600; font-size: 13px; }
+:root.dark .donebtn { color: #63e6a0; }
+.ack-item.resolved { opacity: 0.52; filter: grayscale(0.7); }
+.ack-status { color: var(--sub); font-size: 13px; font-weight: 600; white-space: nowrap; }
+.ack-finish { margin-top: 16px; }
 .run-line {
   padding: 6px 2px;
   font-size: 13px;
@@ -421,6 +437,27 @@ body.side-collapsed #side {
   z-index: 9;
 }
 #overlay.open { display: block; }
+#completion-pause {
+  position: fixed;
+  inset: 0;
+  z-index: 8;
+  background: rgba(0, 0, 0, 0.24);
+  display: grid;
+  place-items: center;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+#completion-pause.open { opacity: 1; pointer-events: auto; }
+.completion-ring {
+  width: 34px;
+  height: 34px;
+  border: 3px solid rgba(10, 132, 255, 0.28);
+  border-top-color: var(--blue);
+  border-radius: 50%;
+  animation: completion-ring-spin 0.8s linear infinite;
+}
+@keyframes completion-ring-spin { to { transform: rotate(360deg); } }
 .sheet {
   position: fixed;
   left: 50%;
@@ -526,6 +563,8 @@ body.side-collapsed #side {
 @media (max-width: 860px) {
   #content { padding: 12px; }
   .compose { flex-direction: column; }
+  .ack-item { align-items: flex-start; flex-direction: column; }
+  .ack-actions { justify-content: flex-start; }
   .compose > .col { width: 100%; }
   .cand-list, .plate-list { max-height: 36vh; }
 }

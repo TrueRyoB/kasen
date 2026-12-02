@@ -106,6 +106,7 @@ pub fn run() {
             commands::get_proxy_store,
             commands::set_task_plate,
             commands::clear_task_plate,
+            commands::acknowledge_reminder,
             commands::mark_taskbar_pin_prompt_shown,
             commands::set_proxy_meta,
             commands::set_env_keys,

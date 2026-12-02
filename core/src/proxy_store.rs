@@ -51,6 +51,11 @@ pub struct ProxyMeta {
     /// None = 締切不明のまま産む。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due_offset_days: Option<i64>,
+    /// Optional, user-assigned cognitive effort on a three-point scale:
+    /// 1 = light, 2 = medium, 3 = heavy. This deliberately remains local so
+    /// opening the same reminder in iOS never changes its text or priority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cognitive_load: Option<u8>,
 }
 
 impl ProxyMeta {
@@ -63,6 +68,7 @@ impl ProxyMeta {
             && self.target_list.is_none()
             && self.repeat_days.is_none()
             && self.due_offset_days.is_none()
+            && self.cognitive_load.is_none()
     }
 }
 
@@ -95,6 +101,15 @@ pub struct ProxyStore {
     /// Reminder ids that already produced a Windows notification.
     #[serde(default)]
     pub notified: HashSet<String>,
+    /// Time-sensitive reminders the user has explicitly seen. Acknowledging
+    /// one is a local UI action only; it never completes or modifies the
+    /// underlying iCloud reminder.
+    #[serde(default)]
+    pub acknowledged: HashSet<String>,
+    /// UTC minute in which a time-sensitive toast was last delivered. This
+    /// limits a burst of simultaneous reminders to one system notification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_notification_minute: Option<i64>,
     /// Last time the weekly "締切不明の課題がN件" meta-reminder fired.
     #[serde(default)]
     pub last_meta_reminder: Option<DateTime<Utc>>,
@@ -150,7 +165,7 @@ pub fn with_store<T>(dir: &Path, f: impl FnOnce(&mut ProxyStore) -> T) -> Result
 
 #[cfg(test)]
 mod tests {
-    use super::{ProxyStore, TaskPlate};
+    use super::{ProxyMeta, ProxyStore, TaskPlate};
 
     #[test]
     fn task_plate_round_trips_as_local_store_data() {
@@ -181,6 +196,24 @@ mod tests {
         let store: ProxyStore = serde_json::from_str("{\"meta\":{}}").unwrap();
         assert!(store.task_plate.is_none());
         assert!(!store.taskbar_pin_prompt_shown);
+        assert!(store.acknowledged.is_empty());
+    }
+
+    #[test]
+    fn acknowledgement_and_cognitive_load_remain_local_store_data() {
+        let mut store = ProxyStore::default();
+        store.acknowledged.insert("arrived".into());
+        store.meta.insert(
+            "task".into(),
+            ProxyMeta {
+                cognitive_load: Some(3),
+                ..ProxyMeta::default()
+            },
+        );
+
+        let restored: ProxyStore = serde_json::from_str(&serde_json::to_string(&store).unwrap()).unwrap();
+        assert!(restored.acknowledged.contains("arrived"));
+        assert_eq!(restored.meta["task"].cognitive_load, Some(3));
     }
 }
 

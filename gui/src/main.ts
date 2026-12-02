@@ -52,10 +52,12 @@ type ProxyMeta = {
   targetList?: string | null;
   repeatDays?: number | null;
   dueOffsetDays?: number | null;
+  cognitiveLoad?: number | null;
 };
 type ProxyStore = {
   meta: Record<string, ProxyMeta>;
   notified: string[];
+  acknowledged: string[];
   lastMetaReminder?: string | null;
   envKeys?: string[];
   excludedLists?: string[];
@@ -122,6 +124,7 @@ syncSidebarForWindow();
 compactWindowQuery.addEventListener("change", syncSidebarForWindow);
 
 const overlayEl = $("#overlay");
+const completionPauseEl = $("#completion-pause");
 let dismissableSheet: HTMLElement | null = null;
 
 function openSheet(id: string, dismissable: boolean) {
@@ -160,6 +163,25 @@ function showPreloader() {
 }
 function hidePreloader() {
   $("#preloader")?.classList.remove("open");
+}
+function showCompletionPause() {
+  completionPauseEl?.classList.add("open");
+}
+function hideCompletionPause() {
+  completionPauseEl?.classList.remove("open");
+}
+function wait(milliseconds: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
+}
+async function withRegistrationPause<T>(fn: () => Promise<T>): Promise<T> {
+  const startedAt = performance.now();
+  showCompletionPause();
+  try {
+    return await fn();
+  } finally {
+    await wait(Math.max(0, 500 - (performance.now() - startedAt)));
+    hideCompletionPause();
+  }
 }
 async function withLoading<T>(fn: () => Promise<T>): Promise<T> {
   showPreloader();
@@ -234,9 +256,15 @@ function glyphForList(list: RemindersList): string {
 let cachedLists: RemindersList[] = [];
 let metaMap: Record<string, ProxyMeta> = {};
 let allCache: AggregatedReminder[] = [];
+let notifiedIds = new Set<string>();
+let acknowledgedIds = new Set<string>();
+type ArrivalDisposition = "flowed" | "plated" | "completed";
+let acknowledgementQueue: AggregatedReminder[] = [];
+let arrivalDispositions = new Map<string, ArrivalDisposition>();
 
 type ViewState =
   | { kind: "dash" }
+  | { kind: "acknowledgements" }
   | { kind: "list"; id: string; title: string }
   | { kind: "search"; q: string };
 let currentView: ViewState = { kind: "dash" };
@@ -279,11 +307,15 @@ function clsOf(r: Reminder): string {
 /// 参照面の資格規則: 課題ありのみ。時点(signal)・習慣(habit)に加え、
 /// upcoming(開始可能時間が未到達 — U1)と集計除外リスト(メモ系)も外す。
 function isTaskCard(r: Reminder): boolean {
+  const due = dueMs(r);
   return (
     clsOf(r) === "task" &&
     !r.completed &&
     r.listId !== upcomingListId &&
-    !excludedLists.has(r.listId)
+    !excludedLists.has(r.listId) &&
+    // A date marks when work becomes available. Never let a future instant
+    // enter the dashboard or plate just because it falls on today's date.
+    (due === null || due <= Date.now())
   );
 }
 function sizeOf(r: Reminder): "大" | "中" | "小" | null {
@@ -295,6 +327,27 @@ function sizeOf(r: Reminder): "大" | "中" | "小" | null {
 function sizeWeight(r: Reminder): number {
   const s = sizeOf(r);
   return s ? SIZE_WEIGHT[s] : SIZE_WEIGHT["中"];
+}
+function cognitiveLoadOf(r: Reminder): number | null {
+  const load = metaOf(r).cognitiveLoad;
+  return load === 1 || load === 2 || load === 3 ? load : null;
+}
+function cognitiveLoadLabel(r: Reminder): string {
+  const labels: Record<number, string> = { 1: "思考: 軽", 2: "思考: 中", 3: "思考: 重" };
+  const load = cognitiveLoadOf(r);
+  return load ? labels[load] : "";
+}
+function cognitiveLoadBadge(r: Reminder): string {
+  const label = cognitiveLoadLabel(r);
+  return label ? `<span class="qbadge purple">${label}</span>` : "";
+}
+function averageCognitiveLoad(ids: string[]): number | null {
+  const loads = ids
+    .map(byId)
+    .filter((r): r is AggregatedReminder => !!r)
+    .map(cognitiveLoadOf)
+    .filter((load): load is number => load !== null);
+  return loads.length > 0 ? loads.reduce((sum, load) => sum + load, 0) / loads.length : null;
 }
 function dueMs(r: Reminder): number | null {
   return r.dueDate ? new Date(r.dueDate).getTime() : null;
@@ -310,7 +363,7 @@ function isOverdue(r: Reminder): boolean {
 }
 function isDueToday(r: Reminder): boolean {
   const m = dueMs(r);
-  return m !== null && !isOverdue(r) && m <= endOfToday().getTime();
+  return m !== null && m <= Date.now() && !isOverdue(r) && m <= endOfToday().getTime();
 }
 function slackDays(r: Reminder): number {
   const m = dueMs(r);
@@ -421,6 +474,8 @@ function requireCollection(id: string | null, title: string): string | null {
 async function loadProxyStore(): Promise<void> {
   const store = await invoke<ProxyStore>("get_proxy_store");
   metaMap = store.meta ?? {};
+  notifiedIds = new Set(store.notified ?? []);
+  acknowledgedIds = new Set(store.acknowledged ?? []);
   envKeys = store.envKeys ?? [];
   excludedLists = new Set(store.excludedLists ?? []);
   if (taskPlateRestorePending) savedTaskPlate = store.taskPlate ?? null;
@@ -533,6 +588,18 @@ function renderListsNav() {
     })
     .join("");
   $("#dashboard-nav-item")?.classList.toggle("on", currentView.kind === "dash");
+  refreshAcknowledgementNav();
+}
+
+function refreshAcknowledgementNav() {
+  const arrivals = acknowledgementCandidates();
+  const acknowledgementNav = $("#acknowledgements-nav-item");
+  if (acknowledgementNav) {
+    acknowledgementNav.style.display = arrivals.length > 0 ? "" : "none";
+    acknowledgementNav.classList.toggle("on", currentView.kind === "acknowledgements");
+  }
+  const acknowledgementCount = $("#acknowledgements-count");
+  if (acknowledgementCount) acknowledgementCount.textContent = String(arrivals.length);
 }
 
 /* ---------------- container switching + skeleton ---------------- */
@@ -569,6 +636,7 @@ type Candidate = { r: AggregatedReminder; score: number; why: Array<[string, str
 function candidatesFor(env: string | null, plate: string[]): Candidate[] {
   const inPlate = new Set(plate);
   const zone = new Set(deadlineZone(allCache).all.map((r) => r.id));
+  const targetCognitiveLoad = averageCognitiveLoad(plate) ?? 2;
   const platePurposes = new Set(
     plate.map((id) => metaMap[id]?.purpose).filter((p): p is string => !!p),
   );
@@ -586,6 +654,14 @@ function candidatesFor(env: string | null, plate: string[]): Candidate[] {
         why.push(["👔同環境", "purple"]);
       }
       const p = metaOf(r).purpose;
+      const cognitiveLoad = cognitiveLoadOf(r);
+      if (cognitiveLoad !== null) {
+        // Favor a sustainable middle effort initially, then keep subsequent
+        // additions close to the average effort already on the plate.
+        const difference = Math.abs(cognitiveLoad - targetCognitiveLoad);
+        score += Math.round((1 - difference / 2) * 35);
+        why.push([cognitiveLoadLabel(r), "purple"]);
+      }
       if (p && platePurposes.has(p)) {
         score += 20;
         why.push(["🔗同系統", "blue"]);
@@ -825,7 +901,7 @@ function renderCompose() {
       return `
         <div class="plate-item" draggable="true" data-plate-i="${i}">
           <div class="t">
-            <div class="name">${titleHtml(r)} ${sizeBadge(r)}${tagBadges(r)}</div>
+            <div class="name">${titleHtml(r)} ${sizeBadge(r)}${cognitiveLoadBadge(r)}${tagBadges(r)}</div>
             <div class="meta">${fmtDue(r)}</div>
           </div>
           <button data-action="remove-plate" data-i="${i}">✕</button>
@@ -849,7 +925,7 @@ function renderCompose() {
                   (c) => `
           <div class="cand ${isSpoilerTask(c.r) ? "cand-spoiler" : ""}" draggable="true" data-drag-id="${escapeHtml(c.r.id)}">
             <div class="t">
-              <div class="name">${titleHtml(c.r)} ${isSpoilerTask(c.r) ? "" : `${sizeBadge(c.r)}${tagBadges(c.r)}`}</div>
+              <div class="name">${titleHtml(c.r)} ${isSpoilerTask(c.r) ? "" : `${sizeBadge(c.r)}${cognitiveLoadBadge(c.r)}${tagBadges(c.r)}`}</div>
               <div class="meta">${isSpoilerTask(c.r) ? "皿へ載せると内容を公開" : fmtDue(c.r)} ${whyBadges(c.why)}</div>
             </div>
             <button data-action="add-plate" data-id="${escapeHtml(c.r.id)}">＋皿へ</button>
@@ -871,6 +947,111 @@ function renderCompose() {
         </div>
       </div>
     </div>`;
+}
+
+function arrivingTasks(): AggregatedReminder[] {
+  return allCache
+    .filter((r) => isTaskCard(r) && notifiedIds.has(r.id) && !acknowledgedIds.has(r.id))
+    .sort((a, b) => (dueMs(a) ?? 0) - (dueMs(b) ?? 0))
+}
+
+function acknowledgementCandidates(): AggregatedReminder[] {
+  // This is an arrival inbox, not a general task inbox. A task that is
+  // immediately available belongs on the dashboard until it actually rings.
+  return arrivingTasks();
+}
+
+function acknowledgementFooter(r: Reminder): { text: string; old: boolean } {
+  const now = Date.now();
+  const timestamp = dueMs(r) ?? new Date(r.created ?? now).getTime();
+  const elapsed = Math.max(0, now - timestamp);
+  const day = 24 * 60 * 60 * 1000;
+  if (dueMs(r) !== null && elapsed < day) {
+    const minutes = Math.floor(elapsed / 60000);
+    if (minutes === 0) return { text: "ついさっき", old: false };
+    if (minutes < 60) return { text: `${minutes}分前`, old: false };
+    return { text: `${Math.floor(minutes / 60)}時間前`, old: false };
+  }
+  const today = new Date();
+  today.setHours(0, 0, 0, 0);
+  const target = new Date(timestamp);
+  target.setHours(0, 0, 0, 0);
+  const days = Math.max(0, Math.round((today.getTime() - target.getTime()) / day));
+  return { text: days === 0 ? "今日" : days === 1 ? "昨日" : `${days}日前`, old: elapsed >= day };
+}
+
+function plateCapacitySummary(): string {
+  if (!sessionDecl || (dashMode !== "compose" && dashMode !== "run")) return "皿は開始されていません";
+  const ratio = plateWeight() / sessionDecl.min;
+  const room = ratio < 0.45 ? "余裕があります" : ratio < 0.8 ? "少し余裕があります" : ratio <= 1 ? "ほぼ一杯です" : "容量を超えています";
+  return `いまの皿: ${room}`;
+}
+
+function canAddToPlate(): boolean {
+  // The acknowledgement inbox can start a plate with its first task.
+  return true;
+}
+
+function renderAcknowledgements() {
+  showContainers("dash");
+  if (mainTitleEl) mainTitleEl.textContent = "受け取り確認";
+  renderListsNav();
+  const queue = [...acknowledgementQueue].sort(
+    (a, b) => {
+      const resolvedOrder = Number(arrivalDispositions.has(a.id)) - Number(arrivalDispositions.has(b.id));
+      if (resolvedOrder !== 0) return resolvedOrder;
+      return (dueMs(a) ?? new Date(a.created ?? 0).getTime()) - (dueMs(b) ?? new Date(b.created ?? 0).getTime());
+    },
+  );
+  const pending = queue.filter((r) => !arrivalDispositions.has(r.id));
+  const items = queue.length
+    ? queue
+        .map(
+          (r) => {
+            const disposition = arrivalDispositions.get(r.id);
+            const status = disposition === "flowed" ? "流しました" : disposition === "plated" ? "皿の先頭に乗せました" : disposition === "completed" ? "完了済み" : "";
+            const footer = acknowledgementFooter(r);
+            return `<div class="ack-item cardbox ${disposition ? "resolved" : ""}" data-ack-card-id="${escapeHtml(r.id)}">
+            <div class="t"><div class="name">${titleHtml(r)} ${isSpoilerTask(r) ? "" : sizeBadge(r)}</div><div class="ack-footer ${footer.old ? "too-old" : ""}">${footer.text}</div></div>
+            ${disposition ? `<div class="ack-status">${status}</div>` : `<div class="ack-actions">
+              <button class="ghostbtn" data-action="flow-arrival" data-id="${escapeHtml(r.id)}">流す</button>
+              <button class="primary" data-action="plate-arrival" data-id="${escapeHtml(r.id)}" ${canAddToPlate() ? "" : "disabled"}>皿に乗せる</button>
+              <button class="donebtn" data-action="complete-arrival" data-id="${escapeHtml(r.id)}">完了済み</button>
+            </div>`}
+          </div>`;
+          },
+        )
+        .join("")
+    : `<div class="empty">確認が必要なタスクはありません。</div>`;
+  if (dashContentEl) dashContentEl.innerHTML = `<div id="acknowledgements" class="ack-screen">
+    <div class="ack-heading"><h2>受け取り確認</h2><p class="muted" id="acknowledgements-pending">${pending.length > 0 ? `あと ${pending.length} 件です。ひとつずつ判断できます。` : "すべて整理できました。"}</p></div>
+    <div class="ack-plate-summary">${escapeHtml(plateCapacitySummary())}</div>
+    <div class="ack-list">${items}</div>
+    ${queue.length > 0 && pending.length === 0 ? `<div class="ack-finish"><button class="primary" data-action="ack-dashboard" autofocus>ダッシュボードへ戻る</button></div>` : ""}
+  </div>`;
+  if (queue.length > 0 && pending.length === 0) requestAnimationFrame(() => $("[data-action='ack-dashboard']")?.focus());
+}
+
+function renderAfterAcknowledgementTransition() {
+  if (currentView.kind === "acknowledgements") renderAcknowledgements();
+  else {
+    refreshAcknowledgementNav();
+    if (currentView.kind === "dash") renderDash();
+  }
+}
+
+function transitionAcknowledgement(id: string, disposition: ArrivalDisposition): () => void {
+  const wasAcknowledged = acknowledgedIds.has(id);
+  const previousDisposition = arrivalDispositions.get(id);
+  acknowledgedIds.add(id);
+  arrivalDispositions.set(id, disposition);
+  renderAfterAcknowledgementTransition();
+  return () => {
+    if (!wasAcknowledged) acknowledgedIds.delete(id);
+    if (previousDisposition) arrivalDispositions.set(id, previousDisposition);
+    else arrivalDispositions.delete(id);
+    renderAfterAcknowledgementTransition();
+  };
 }
 
 function renderRun() {
@@ -951,6 +1132,78 @@ async function completeReminder(id: string) {
   }
 }
 
+function acknowledgeReminder(id: string) {
+  const rollback = transitionAcknowledgement(id, "flowed");
+  void invoke("acknowledge_reminder", { id }).catch(async (err) => {
+    rollback();
+    await reportMutationError(err, viewErrorEl);
+  });
+}
+
+function plateArrival(id: string) {
+  const reminder = byId(id);
+  if (!reminder) return;
+  const prior = {
+    plateIds: [...plateIds],
+    sessionDecl: sessionDecl ? { ...sessionDecl } : null,
+    dashMode,
+    runDoneCount,
+  };
+  const startsPlate = !sessionDecl || (dashMode !== "compose" && dashMode !== "run");
+  if (startsPlate) {
+    // Match the dashboard's default declaration without making the user leave
+    // the arrival decision just to create an empty plate first.
+    sessionDecl = { min: 60, env: null };
+    dashMode = "compose";
+    runDoneCount = 0;
+    plateIds = [];
+  }
+  if (!plateIds.includes(id)) plateIds.unshift(id);
+  persistTaskPlate();
+  const rollback = transitionAcknowledgement(id, "plated");
+  if (startsPlate) toast("新しい皿を始めました");
+  void invoke("acknowledge_reminder", { id }).then(() => {
+    if (dashMode === "run") void ensureFlagged(reminder, true);
+  }).catch(async (err) => {
+    plateIds = prior.plateIds;
+    sessionDecl = prior.sessionDecl;
+    dashMode = prior.dashMode;
+    runDoneCount = prior.runDoneCount;
+    persistTaskPlate();
+    rollback();
+    await reportMutationError(err, viewErrorEl);
+  });
+}
+
+function completeArrival(id: string) {
+  const reminder = byId(id);
+  if (!reminder) return;
+  const priorCache = allCache;
+  const priorPlateIds = [...plateIds];
+  allCache = allCache.filter((r) => r.id !== id);
+  plateIds = plateIds.filter((plateId) => plateId !== id);
+  persistTaskPlate();
+  const rollback = transitionAcknowledgement(id, "completed");
+  const patch = reminder.flagged ? { completed: true, flagged: false } : { completed: true };
+  // Completion should feel acknowledged before the normal follow-up prompt
+  // arrives, without making the user wait for the remote save.
+  let completionAccepted = true;
+  showCompletionPause();
+  window.setTimeout(() => {
+    hideCompletionPause();
+    if (completionAccepted) promptNextTask(reminder);
+  }, 500);
+  void invoke<Reminder>("update_reminder", { reminder: { ...reminder, ...patch } }).catch(async (err) => {
+    completionAccepted = false;
+    allCache = priorCache;
+    plateIds = priorPlateIds;
+    persistTaskPlate();
+    rollback();
+    closeQuick();
+    await reportMutationError(err, viewErrorEl);
+  });
+}
+
 async function toggleFlagById(id: string) {
   const r = byId(id) ?? currentReminders.find((x) => x.id === id);
   if (!r) return;
@@ -965,6 +1218,7 @@ async function toggleFlagById(id: string) {
 
 function rerenderCurrentView() {
   if (currentView.kind === "dash") renderDash();
+  else if (currentView.kind === "acknowledgements") renderAcknowledgements();
   else if (currentView.kind === "list") renderRows(currentReminders, false);
   else renderRows(currentReminders, true);
 }
@@ -1002,6 +1256,21 @@ function bindDashActions() {
       }
       case "done":
         void completeReminder(id);
+        break;
+      case "acknowledge":
+        void acknowledgeReminder(id);
+        break;
+      case "flow-arrival":
+        void acknowledgeReminder(id);
+        break;
+      case "plate-arrival":
+        void plateArrival(id);
+        break;
+      case "complete-arrival":
+        void completeArrival(id);
+        break;
+      case "ack-dashboard":
+        void selectDashboard();
         break;
       case "add-plate":
         if (!plateIds.includes(id)) plateIds.push(id);
@@ -1173,12 +1442,14 @@ function openQuick(kind: QuickKind, opt: { heading?: string } = {}) {
   if (!quickrowEl || cachedLists.length === 0) return;
   const head = opt.heading ? `<span class="quick-heading">${escapeHtml(opt.heading)}</span>` : "";
   const sizeSel = `<select id="q-size" title="所要時間"><option value="9">小</option><option value="5" selected>中</option><option value="1">大</option></select>`;
+  const cognitiveSel = `<select id="q-cognitive-load" title="認知負荷"><option value="">認知負荷: 未設定</option><option value="1">認知負荷: 軽い</option><option value="2">認知負荷: 中くらい</option><option value="3">認知負荷: 重い</option></select>`;
 
   let inner = "";
   if (kind === "task") {
     inner = `${head}<b>やること</b>
       <input type="text" id="q-title" placeholder="タイトル(Enterで追加)" />
       ${sizeSel}
+      ${cognitiveSel}
       <input type="date" id="q-due" title="任意: 開始日(その日まで待機)" />
       <button class="primary" id="q-submit">追加</button>
       <button class="ghostbtn" id="q-close">閉じる</button>
@@ -1187,6 +1458,7 @@ function openQuick(kind: QuickKind, opt: { heading?: string } = {}) {
     inner = `${head}<b>リマインド</b>
       <input type="text" id="q-title" placeholder="タイトル" />
       ${sizeSel}
+      ${cognitiveSel}
       <input type="datetime-local" id="q-due" />
       <button class="primary" id="q-submit">追加</button>
       <button class="ghostbtn" id="q-close">閉じる</button>
@@ -1239,12 +1511,36 @@ function closeQuick() {
   quickrowEl.innerHTML = "";
 }
 
+function addCreatedReminderToView(card: Reminder, listId: string) {
+  const list = cachedLists.find((candidate) => candidate.id === listId);
+  const reminder: AggregatedReminder = { ...card, listTitle: list?.title ?? "" };
+  if (!allCache.some((candidate) => candidate.id === card.id)) allCache = [...allCache, reminder];
+  if (list && !list.reminderIds.includes(card.id)) list.reminderIds.push(card.id);
+  renderListsNav();
+  if (currentView.kind === "dash") renderDash();
+  else if (currentView.kind === "list" && currentView.id === listId) {
+    currentReminders = [...currentReminders, reminder];
+    renderRows(currentReminders, false);
+  } else {
+    // In the acknowledgement view, an immediately available task is not an
+    // arrival. Preserve the current queue instead of fetching and replacing it.
+    refreshAcknowledgementNav();
+  }
+}
+
 async function submitQuick() {
   if (!quickrowEl) return;
   const kind = quickrowEl.dataset.kind as QuickKind | undefined;
   const title = $<HTMLInputElement>("#q-title")?.value.trim() ?? "";
   if (!kind || !title) return;
   const priority = Number($<HTMLSelectElement>("#q-size")?.value ?? "0");
+  const cognitiveLoad = Number($<HTMLSelectElement>("#q-cognitive-load")?.value ?? "0");
+  const saveQuickCognitiveLoad = async (card: Reminder) => {
+    if (cognitiveLoad < 1 || cognitiveLoad > 3) return;
+    const meta: ProxyMeta = { ...(metaMap[card.id] ?? {}), cognitiveLoad };
+    await invoke("set_proxy_meta", { id: card.id, meta });
+    metaMap[card.id] = meta;
+  };
 
   try {
     if (kind === "later") {
@@ -1259,7 +1555,7 @@ async function submitQuick() {
       }
       const repeat = Number($<HTMLSelectElement>("#q-repeat")?.value ?? "0");
       const offsetRaw = $<HTMLInputElement>("#q-offset")?.value ?? "";
-      await withLoading(async () => {
+      await withRegistrationPause(async () => {
         const card = await invoke<Reminder>("create_reminder", {
           listId: upcomingId,
           title,
@@ -1281,18 +1577,32 @@ async function submitQuick() {
       const taskId = requireCollection(taskListId, "課題");
       if (!taskId) return;
       if (!d) {
-        await withLoading(() => invoke("create_reminder", {
-          listId: taskId, title, notes: "", priority, flagged: false, dueDate: null, allDay: false,
-        }));
+        // Keep the add pane visible beneath the registration pause; it closes
+        // only after the blue-ring transition has completed.
+        void (async () => {
+          try {
+            const card = await withRegistrationPause(() => invoke<Reminder>("create_reminder", {
+              listId: taskId, title, notes: "", priority, flagged: false, dueDate: null, allDay: false,
+            }));
+            closeQuick();
+            addCreatedReminderToView(card, taskId);
+            void saveQuickCognitiveLoad(card).catch((err) => console.warn("could not save cognitive load", err));
+            toast("追加しました");
+          } catch (err) {
+            await reportMutationError(err, viewErrorEl);
+          }
+        })();
+        return;
       } else {
         const upcomingId = requireCollection(upcomingListId, "upcoming");
         if (!upcomingId) return;
-        await withLoading(async () => {
+        await withRegistrationPause(async () => {
           const card = await invoke<Reminder>("create_reminder", {
             listId: upcomingId, title, notes: "", priority, flagged: false,
             dueDate: deviceLocalDateToIso(d), allDay: true,
           });
           const meta: ProxyMeta = { targetList: taskId };
+          if (cognitiveLoad >= 1 && cognitiveLoad <= 3) meta.cognitiveLoad = cognitiveLoad;
           await invoke("set_proxy_meta", { id: card.id, meta });
           metaMap[card.id] = meta;
         });
@@ -1306,8 +1616,8 @@ async function submitQuick() {
         toast("日時を入れてください");
         return;
       }
-      await withLoading(() =>
-        invoke("create_reminder", {
+      await withRegistrationPause(async () => {
+        const card = await invoke<Reminder>("create_reminder", {
           listId: taskId,
           title,
           notes: "",
@@ -1315,8 +1625,9 @@ async function submitQuick() {
           flagged: false,
           dueDate: deviceLocalDateTimeToIso(d),
           allDay: false,
-        }),
-      );
+        });
+        await saveQuickCognitiveLoad(card);
+      });
     } else {
       const taskId = requireCollection(taskListId, "課題");
       if (!taskId) return;
@@ -1330,7 +1641,7 @@ async function submitQuick() {
         Number(c.value),
       );
       const group = crypto.randomUUID();
-      await withLoading(async () => {
+      await withRegistrationPause(async () => {
         const main = await invoke<Reminder>("create_reminder", {
           listId: taskId,
           title,
@@ -1408,7 +1719,25 @@ async function selectDashboard() {
     await loadProxyStore();
     await fetchAll();
     restoreTaskPlate();
+    renderListsNav();
     renderDash();
+  } catch (err) {
+    if (viewErrorEl) viewErrorEl.textContent = friendlyError(err);
+  }
+}
+
+async function selectAcknowledgements() {
+  currentView = { kind: "acknowledgements" };
+  exitEditMode();
+  showContainers("dash");
+  if (viewErrorEl) viewErrorEl.textContent = "";
+  if (dashContentEl) dashContentEl.innerHTML = skeletonHtml();
+  try {
+    await loadProxyStore();
+    await fetchAll();
+    acknowledgementQueue = acknowledgementCandidates();
+    arrivalDispositions = new Map();
+    renderAcknowledgements();
   } catch (err) {
     if (viewErrorEl) viewErrorEl.textContent = friendlyError(err);
   }
@@ -1444,10 +1773,13 @@ async function refreshCurrentView() {
     try {
       await loadProxyStore();
       await fetchAll();
+      renderListsNav();
       renderDash();
     } catch (err) {
       if (viewErrorEl) viewErrorEl.textContent = friendlyError(err);
     }
+  } else if (currentView.kind === "acknowledgements") {
+    await selectAcknowledgements();
   } else if (currentView.kind === "list") {
     await selectList(currentView.id, currentView.title);
   } else {
@@ -1591,6 +1923,7 @@ function openEditSheet(id: string) {
   setVal("#edit-title", cleanTitle(r));
   setVal("#edit-notes", r.desc);
   setVal("#edit-size", String(r.priority));
+  setVal("#edit-cognitive-load", meta.cognitiveLoad ? String(meta.cognitiveLoad) : "");
   setVal("#edit-due-date", r.dueDate ? toLocalDatetimeInputValue(new Date(r.dueDate)) : "");
   const timeZoneHint = $("#edit-time-zone");
   if (timeZoneHint) timeZoneHint.textContent = `Times use this device's time zone: ${deviceTimeZone()}.`;
@@ -1671,6 +2004,11 @@ function bindEditSheet() {
   });
   $("#edit-size")?.addEventListener("change", (e) => {
     void applyEdit({ priority: Number((e.target as HTMLSelectElement).value) });
+  });
+  $("#edit-cognitive-load")?.addEventListener("change", (e) => {
+    if (!editingReminder) return;
+    const value = Number((e.target as HTMLSelectElement).value);
+    void saveMeta(editingReminder.id, { cognitiveLoad: value >= 1 && value <= 3 ? value : null });
   });
   $("#edit-flagged")?.addEventListener("change", (e) => {
     void applyEdit({ flagged: (e.target as HTMLInputElement).checked });
@@ -1822,6 +2160,11 @@ function bindNavigation() {
     if (searchInputEl) searchInputEl.value = "";
     void selectDashboard();
   });
+  $("#acknowledgements-nav-item")?.addEventListener("click", (e) => {
+    e.preventDefault();
+    if (searchInputEl) searchInputEl.value = "";
+    void selectAcknowledgements();
+  });
   listsListEl?.addEventListener("click", (e) => {
     const target = e.target as HTMLElement;
     // アイコンクリック = 集計対象のトグル(メモ系リストの逃し先)
@@ -1895,6 +2238,13 @@ async function onReady() {
     void listen("reminders-changed", () => {
       void refreshCurrentView();
     });
+    void listen<string>("reminder-arrived", () => {
+      void (async () => {
+        // The native toast has already brought the window forward. Land on
+        // its dedicated acknowledgement screen without completing the task.
+        await selectAcknowledgements();
+      })();
+    });
   }
   if (listsErrorEl) listsErrorEl.textContent = "";
   try {
@@ -1965,7 +2315,15 @@ async function boot() {
     return;
   }
 
-  const resumed = await invoke<boolean>("try_resume", { appleId });
+  let resumed = false;
+  try {
+    resumed = await invoke<boolean>("try_resume", { appleId });
+  } catch (err) {
+    // A resume failure must never strand the app behind a loading screen.
+    // The persisted session is only a convenience; interactive login remains
+    // the safe recovery path.
+    console.warn("could not resume session; showing login", err);
+  }
   if (resumed) {
     await onReady();
     return;

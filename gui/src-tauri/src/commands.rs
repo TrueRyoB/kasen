@@ -105,11 +105,22 @@ pub async fn submit_two_factor_code(
         }
     };
 
-    client
-        .validate_trusted_device_code(&code)
-        .await
-        .map_err(|e| e.to_string())?;
-    let data = client.trust_session().await.map_err(|e| e.to_string())?;
+    if let Err(error) = client.validate_trusted_device_code(&code).await {
+        // A mistyped or temporarily rejected 2FA code is recoverable. Keep
+        // the in-memory challenge client so the user can submit another code
+        // instead of being stranded on a form with no active auth state.
+        let mut guard = state.auth.lock().await;
+        *guard = AuthState::AwaitingTwoFactor { client };
+        return Err(error.to_string());
+    }
+    let data = match client.trust_session().await {
+        Ok(data) => data,
+        Err(error) => {
+            let mut guard = state.auth.lock().await;
+            *guard = AuthState::AwaitingTwoFactor { client };
+            return Err(error.to_string());
+        }
+    };
 
     let http = client.http_client();
     let client_id = client.client_id().to_string();
@@ -189,13 +200,16 @@ pub async fn create_reminder(
     flagged: bool,
     due_date: Option<DateTime<Utc>>,
     all_day: bool,
+    app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Reminder, String> {
     let reminders = reminders_service(&state).await?;
-    reminders
+    let created = reminders
         .create(&list_id, &title, &notes, priority, flagged, due_date, all_day)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    crate::watch::schedule_created_reminder(app, created.clone());
+    Ok(created)
 }
 
 /// Whole proxy-local store (per-card meta + notifier bookkeeping) in one
@@ -223,6 +237,18 @@ pub fn clear_task_plate() -> Result<(), String> {
     let dir = session_store::data_dir().map_err(|e| e.to_string())?;
     proxy_store::with_store(&dir, |store| {
         store.task_plate = None;
+    })
+    .map_err(|e| e.to_string())
+}
+
+/// Mark a delivered time-sensitive reminder as seen in the local dashboard.
+/// This is intentionally separate from `update_reminder`: acknowledgement is
+/// not completion and must never write to the user's iCloud data.
+#[tauri::command]
+pub fn acknowledge_reminder(id: String) -> Result<(), String> {
+    let dir = session_store::data_dir().map_err(|e| e.to_string())?;
+    proxy_store::with_store(&dir, |store| {
+        store.acknowledged.insert(id);
     })
     .map_err(|e| e.to_string())
 }
