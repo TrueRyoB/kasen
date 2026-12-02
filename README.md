@@ -1,4 +1,4 @@
-# reminder-proxy-client
+# Kasen - reminder desktop client
 
 <img src="resources/screenshot.png" alt="Screenshot from a user" width="500" style="border-radius: 5px;"/>
 
