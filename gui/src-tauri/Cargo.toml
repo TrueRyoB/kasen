@@ -1,6 +1,6 @@
 [package]
 name = "gui"
-version = "0.1.7"
+version = "0.1.8"
 description = "reminder -- desktop proxy client for iOS Reminders (Tauri frontend host)"
 authors = ["TrueRyoB"]
 license = "MIT"
