@@ -1,5 +1,9 @@
 # reminder-proxy-client
 
+<img src="resources/screenshot.png" alt="Screenshot from a user" width="500" style="border-radius: 5px;"/>
+
+image: a sample screenshot of a release [v.0.1.8](https://github.com/TrueRyoB/reminder-ios-proxy-desktop-client/releases/tag/v0.1.8)
+
 An unofficial Windows client/daemon for iCloud Reminders, built to work
 around the poor UX of [iCloud.com Reminders for Web](https://icloud.com/reminders)
 on Windows: no real-time notifications, no manual reordering, and no quick
@@ -108,6 +112,39 @@ your global `PATH`:
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\scripts\run-gui.ps1
 ```
+
+#### Installing Node.js locally on Windows
+
+The launcher expects Node at `.tools\node\node.exe` and npm at
+`.tools\node\npm.cmd`. A global Node installation is neither required nor
+used. This keeps the development setup isolated from other projects on the
+same PC.
+
+1. Download the current Windows x64 **ZIP** archive from the official
+   [Node.js download page](https://nodejs.org/en/download), rather than the
+   MSI installer.
+2. Extract the archive into `.tools\node` so this file exists:
+
+   ```text
+   .tools\node\node.exe
+   ```
+
+3. In PowerShell, verify the local tools:
+
+   ```powershell
+   .\.tools\node\node.exe --version
+   .\.tools\node\npm.cmd --version
+   ```
+
+4. Run the launcher from the repository root:
+
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\scripts\run-gui.ps1
+   ```
+
+The first launch runs `npm ci` in `gui\` and may take a few minutes while it
+downloads frontend packages and compiles Rust dependencies. `.tools`,
+`gui\node_modules`, and build output are ignored by Git.
 
 The launcher starts Tauri in development mode and installs the locked frontend
 dependencies on its first run. It uses bundled portable GCC-MinGW and LLVM
